@@ -27,6 +27,9 @@ from . import codesign, verify
 
 COPY_PREFIX = ".apfscmp-"
 ORIG_PREFIX = ".apfscmp-orig-"
+# `status` says "yes" from this share of the bytes ditto would compress, and "no" under the rest.
+# Trees made by `copy` measured 0.998 and more, trees never compressed 0 (README).
+MOSTLY = 0.95
 
 
 class Usage(Exception):
@@ -280,8 +283,41 @@ def cmd_discard(args: argparse.Namespace) -> int:
     return 0
 
 
+def size_text(n: int) -> str:
+    for unit, shift in (("GiB", 30), ("MiB", 20)):
+        if n >= (1 << shift) // 10:
+            return f"{n / (1 << shift):.2f} {unit}"
+    return f"{n / 1024:.1f} KiB"
+
+
+def verdict(files: int, c: verify.Coverage) -> str:
+    """`yes`, `partly` or `no`, and why. Weighed by bytes, among the data ditto would compress:
+    what it leaves plain in any tree says nothing about whether the tree was compressed."""
+    total = c.compressed + c.pending
+    done, goal = size_text(c.compressed), f"the {size_text(total)} that ditto would compress"
+    if not files:
+        answer, why = "no", "there are no files"
+    elif not total:
+        answer, why = "no", "no file is compressed"
+        if not c.unread:
+            why += ", and ditto would leave them all plain: a copy made by this tool looks the same"
+    elif c.compressed >= MOSTLY * total:
+        answer, why = "yes", f"{done} of {goal} is compressed"
+        if c.left_plain:
+            why += f"; it leaves the other {size_text(c.left_plain)} plain"
+    elif c.compressed > (1 - MOSTLY) * total:
+        answer, why = "partly", f"{done} of {goal} is compressed; {size_text(c.pending)} is not"
+    else:
+        answer, why = "no", f"{f'only {done}' if c.compressed else 'none'} of {goal} is compressed"
+    if c.unread:
+        why += f"; {size_text(c.unread)} could not be read and is not counted"
+    return f"compressed: {answer} ({why})"
+
+
 def cmd_status(args: argparse.Namespace) -> int:
-    st = verify.tree_stats(args.path)
+    entries = verify.walk(args.path)
+    st = verify.tree_stats(args.path, entries)
+    log(verdict(st.files, verify.coverage(args.path, entries)))
     ratio = st.allocated / st.logical if st.logical else 1
     log(
         f"{st.files} files, logical {st.logical / 2**30:.2f} GiB, allocated {st.allocated / 2**30:.2f} GiB "
@@ -320,7 +356,7 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--force", action="store_true", help="go on although processes name the tree")
         s.add_argument("--yes", action="store_true", help="confirm `finish`")
         s.set_defaults(fn=fn)
-    s = sub.add_parser("status", help="files, logical and allocated size and compression types of a tree")
+    s = sub.add_parser("status", help="whether a tree is compressed, its files, sizes and compression types")
     s.add_argument("path")
     s.set_defaults(fn=cmd_status)
     for name, fn, help_ in (

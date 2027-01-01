@@ -165,6 +165,83 @@ class ApfsCompressTest(unittest.TestCase):
         with self.assertRaises(PermissionError):
             verify.walk(str(self.src))
 
+    def status(self, path: Path) -> str:
+        """The verdict line, after a check that the older lines still follow it."""
+        r = run("status", str(path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, sizes, types = r.stdout.splitlines()
+        self.assertRegex(sizes, r"^\d+ files, logical [\d.]+ GiB, allocated [\d.]+ GiB \([\d.]+\)$")
+        self.assertRegex(types, r"^types: \{.*\}$")
+        return first
+
+    def test_status_says_whether_a_tree_is_compressed(self) -> None:
+        self.assertRegex(self.status(self.src), r"^compressed: no \(none of the .* is compressed\)$")
+        self.copy_ok()
+        self.assertRegex(self.status(self.copy), r"^compressed: yes \(.* leaves the other .* plain\)$")
+        # Many files that ditto leaves plain do not change the answer...
+        for i in range(200):
+            (self.copy / f"small-{i}.txt").write_text("compressible line of text\n" * 100)
+        (self.copy / "image.png").write_bytes(b"a" * 3_000_000)
+        self.assertRegex(self.status(self.copy), r"^compressed: yes ")
+        # ...and one large new file that it would compress does.
+        (self.copy / "new.txt").write_text("compressible line of text\n" * 40000)
+        self.assertRegex(self.status(self.copy), r"^compressed: partly \(.*; .* is not\)$")
+
+    def test_status_of_a_tree_that_cannot_shrink(self) -> None:
+        plain = Path(self.tmp.name) / "plain"
+        plain.mkdir()
+        self.assertEqual(self.status(plain), "compressed: no (there are no files)")
+        (plain / "small.txt").write_text("a" * 16384)
+        (plain / "image.png").write_bytes(b"a" * 100_000)
+        (plain / "data.zip").write_bytes(os.urandom(300_000))
+        # The same answer before and after the tool: nothing on disk tells the two apart.
+        before = self.status(plain)
+        self.assertRegex(before, r"^compressed: no \(no file is compressed, and ditto would leave them all")
+        self.assertEqual(run("copy", str(plain)).returncode, 0)
+        self.assertEqual(self.status(plain.with_name(".apfscmp-plain")), before)
+
+    def test_status_counts_what_ditto_compresses(self) -> None:
+        # The limits in verify are measured, not documented by Apple: a new macOS may move them.
+        text = b"compressible line of text\n" * 1000
+        tree = Path(self.tmp.name) / "limits"
+        tree.mkdir()
+        (tree / "at-limit").write_bytes(text[:16384])
+        (tree / "over-limit").write_bytes(text[:16385])
+        for i, suffix in enumerate((*verify.DITTO_SKIPPED_SUFFIXES, ".PNG", ".zip")):
+            (tree / f"{i}{suffix}").write_bytes(text)
+        (tree / "random").write_bytes(os.urandom(100_000))
+        before = verify.coverage(str(tree), verify.walk(str(tree)))
+        copy = Path(self.tmp.name) / "limits-copy"
+        subprocess.run(["ditto", "--noclone", "--hfsCompression", str(tree), str(copy)], check=True)
+        after = verify.coverage(str(copy), verify.walk(str(copy)))
+        self.assertEqual(before.pending, 16385 + 2 * len(text))
+        self.assertEqual(after, verify.Coverage(compressed=before.pending, left_plain=before.left_plain))
+
+    def test_status_leaves_out_appledouble_files(self) -> None:
+        # ditto does not copy them and restore_appledouble does, without compression.
+        (self.src / "._orphan").write_bytes(b"AppleDouble " * 50_000)
+        self.copy_ok()
+        self.assertRegex(self.status(self.copy), r"^compressed: yes ")
+
+    def test_status_says_what_it_could_not_read(self) -> None:
+        (self.src / "text.txt").chmod(0)
+        self.assertRegex(self.status(self.src), r"; 0\.99 MiB could not be read and is not counted\)$")
+
+    def test_verdict_weighs_bytes(self) -> None:
+        for compressed, pending, answer in (
+            (95, 5, "yes"),
+            (94, 6, "partly"),
+            (6, 94, "partly"),
+            (5, 95, "no"),
+        ):
+            c = verify.Coverage(compressed=compressed << 20, pending=pending << 20, left_plain=1 << 40)
+            self.assertTrue(apfs_compress.verdict(1, c).startswith(f"compressed: {answer} ("), (c, answer))
+        unread = verify.Coverage(unread=1 << 30)
+        self.assertEqual(
+            apfs_compress.verdict(1, unread),
+            "compressed: no (no file is compressed; 1.00 GiB could not be read and is not counted)",
+        )
+
     def test_process_check_escapes_the_path(self) -> None:
         # pgrep -f takes a regular expression; "(1)" would match "1" and "[a]" would match "a".
         tree = Path(self.tmp.name) / "tree (1) [a]"

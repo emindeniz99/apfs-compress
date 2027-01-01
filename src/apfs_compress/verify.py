@@ -19,6 +19,7 @@ import os
 import stat
 import struct
 import subprocess
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 XATTR_NOFOLLOW = 0x0001
 XATTR_SHOWCOMPRESSION = 0x0020
 UF_COMPRESSED = 0x20
+SF_DATALESS = 0x40000000  # the content is in the cloud only; reading the file would download it
 DEFAULT_THREADS = os.cpu_count() or 8
 # Written by macOS itself, so a copy cannot keep their values and only their presence can match:
 # com.apple.provenance (macOS 13+): an 11-byte ID of the app whose process created the file;
@@ -52,6 +54,17 @@ TYPE_NAMES = {
     13: "LZBITMAP xattr",
     14: "LZBITMAP rsrc",
 }
+# What `ditto --hfsCompression` leaves plain, measured with research/ditto_limits.py (README,
+# "What `status` counts"): files up to 16 KiB or over 512 MiB, files with these suffixes (in
+# lower case only), and files that would not shrink to about 0.79 of their size.
+DITTO_MIN_SIZE = (16 << 10) + 1
+DITTO_MAX_SIZE = 512 << 20
+DITTO_SKIPPED_SUFFIXES = (".dmg", ".gif", ".gz", ".mp3", ".png")
+# zlib level 1 stands in for LZVN, which the standard library lacks. LZVN packs less tightly,
+# so the limit is a little under ditto's own.
+SHRINKS_BELOW = 0.75
+SAMPLE_CHUNK = 64 << 10  # decmpfs compresses in blocks of this size
+SAMPLE_CHUNKS = 4
 
 _libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
 _libc.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
@@ -248,12 +261,13 @@ class TreeStats:
     types: dict[str, int] = field(default_factory=dict)
 
 
-def tree_stats(root: str) -> TreeStats:
+def tree_stats(root: str, entries: dict[str, os.stat_result] | None = None) -> TreeStats:
     """Logical and allocated bytes and decmpfs types of a tree. Allocated counts st_blocks,
-    which for a compressed file is its compressed storage."""
+    which for a compressed file is its compressed storage. entries is a walk of root, when the
+    caller already has one."""
     st = TreeStats()
     types: collections.Counter[str] = collections.Counter()
-    for rel, s in walk(root).items():
+    for rel, s in (walk(root) if entries is None else entries).items():
         st.allocated += s.st_blocks * 512
         if stat.S_ISREG(s.st_mode):
             st.files += 1
@@ -262,6 +276,68 @@ def tree_stats(root: str) -> TreeStats:
             types["not compressed" if t is None else TYPE_NAMES.get(t, f"type {t}")] += 1
     st.types = dict(types.most_common())
     return st
+
+
+def shrinks(path: str, size: int) -> bool:
+    """Whether the file would shrink enough for ditto to compress it, estimated from up to
+    SAMPLE_CHUNKS blocks spread over it."""
+    blocks = -(-size // SAMPLE_CHUNK)
+    n = min(blocks, SAMPLE_CHUNKS)
+    read = packed = 0
+    with open(path, "rb") as f:
+        for i in range(n):
+            f.seek(blocks * i // n * SAMPLE_CHUNK)
+            chunk = f.read(SAMPLE_CHUNK)
+            read += len(chunk)
+            packed += min(len(zlib.compress(chunk, 1)), len(chunk))
+    return packed < SHRINKS_BELOW * read
+
+
+@dataclass
+class Coverage:
+    """Logical bytes of a tree's regular files, by what ditto did or would do with them."""
+
+    compressed: int = 0
+    pending: int = 0  # plain, and ditto would compress it
+    left_plain: int = 0  # plain, and ditto would leave it so
+    unread: int = 0  # plain, and the content could not be sampled
+
+
+def coverage(root: str, entries: dict[str, os.stat_result], threads: int = DEFAULT_THREADS) -> Coverage:
+    """How much of what ditto would compress is compressed. Small files and dense data stay plain
+    in a compressed tree too, so plain files are sampled to tell those from files that were never
+    compressed."""
+    c = Coverage()
+    candidates: list[tuple[str, int]] = []
+    for rel, s in entries.items():
+        if not stat.S_ISREG(s.st_mode):
+            continue
+        # An AppleDouble file is plain in every copy: restore_appledouble puts it there.
+        skipped = rel.endswith(DITTO_SKIPPED_SUFFIXES) or os.path.basename(rel).startswith("._")
+        if s.st_flags & UF_COMPRESSED:
+            c.compressed += s.st_size
+        elif skipped or not DITTO_MIN_SIZE <= s.st_size <= DITTO_MAX_SIZE:
+            c.left_plain += s.st_size
+        elif s.st_flags & SF_DATALESS:
+            c.unread += s.st_size
+        else:
+            candidates.append((os.path.join(root, rel), s.st_size))
+
+    def sample(item: tuple[str, int]) -> bool | None:
+        try:
+            return shrinks(*item)
+        except OSError:  # no permission to read it, or it is gone since the walk
+            return None
+
+    with ThreadPoolExecutor(threads) as pool:
+        for (_, size), result in zip(candidates, pool.map(sample, candidates)):
+            if result is None:
+                c.unread += size
+            elif result:
+                c.pending += size
+            else:
+                c.left_plain += size
+    return c
 
 
 @dataclass
