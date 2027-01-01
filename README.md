@@ -52,7 +52,7 @@ apfs-compress swap     SRC            # put the verified copy in SRC's place; th
 apfs-compress rollback SRC            # undo swap
 apfs-compress finish   SRC --yes      # delete the original that swap moved aside
 apfs-compress discard  SRC            # delete a copy that was not swapped in
-apfs-compress status   PATH           # files, logical vs allocated size, compression types
+apfs-compress status   PATH           # compressed: yes, partly or no; files, sizes, compression types
 apfs-compress verify   ORIGINAL COPY  # content and metadata comparison alone
 apfs-compress codesign ORIGINAL COPY  # code-signature comparison alone
 ```
@@ -68,6 +68,15 @@ apfs-compress codesign ORIGINAL COPY  # code-signature comparison alone
 | 2 | a precondition failed; nothing was changed |
 | 3 | `ditto` (or the `cp` that restores AppleDouble files) failed |
 | 4 | a file operation failed; the message names the file. Check the files beside SRC |
+
+### What `status` counts
+
+`status` starts with `compressed: yes`, `partly` or `no` and the reason. Most files of a well compressed tree are plain, because `ditto` leaves small files and dense data alone, so the answer does not come from the number of files. It is the share, in bytes, of the data `ditto` would compress that is compressed: `yes` from 95%, `no` up to 5%, `partly` between. The reason gives the amounts.
+
+- **Plain files that count against the tree** are those `ditto` would compress. `status` reads up to four 64 KiB blocks of each plain file within `ditto`'s limits and compresses them in memory; nothing is written.
+- **`ditto`'s limits** are not documented. On macOS 27.3 (`research/ditto_limits.py`) it left plain: files up to 16 KiB, files over 512 MiB, files named `.dmg`, `.gif`, `.gz`, `.mp3` or `.png` whatever they hold, and files that would not shrink to about 0.79 of their size.
+- **Measured** on five Unity editors: in three that this tool compressed, at least 99.8% of that data was compressed, though 77% to 85% of the files were plain; in two that were never compressed, none was.
+- **What it cannot tell:** when no file is compressed and none would be, a tree looks the same before and after `copy`. The answer is `no`, and the reason says this. Files it cannot read are left out and named as an amount.
 
 ### Files beside SRC
 
