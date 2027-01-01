@@ -217,6 +217,12 @@ class ApfsCompressTest(unittest.TestCase):
         self.assertEqual(before.pending, 16385 + 2 * len(text))
         self.assertEqual(after, verify.Coverage(compressed=before.pending, left_plain=before.left_plain))
 
+    def test_status_leaves_out_appledouble_files(self) -> None:
+        # ditto does not copy them and restore_appledouble does, without compression.
+        (self.src / "._orphan").write_bytes(b"AppleDouble " * 50_000)
+        self.copy_ok()
+        self.assertRegex(self.status(self.copy), r"^compressed: yes ")
+
     def test_status_says_what_it_could_not_read(self) -> None:
         (self.src / "text.txt").chmod(0)
         self.assertRegex(self.status(self.src), r"; 0\.99 MiB could not be read and is not counted\)$")

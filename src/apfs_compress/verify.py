@@ -316,6 +316,8 @@ def coverage(root: str, entries: dict[str, os.stat_result], threads: int = DEFAU
             c.compressed += s.st_size
         elif not DITTO_MIN_SIZE <= s.st_size <= DITTO_MAX_SIZE or rel.endswith(DITTO_SKIPPED_SUFFIXES):
             c.left_plain += s.st_size
+        elif os.path.basename(rel).startswith("._"):  # AppleDouble: restore_appledouble copies it as it is
+            c.left_plain += s.st_size
         elif s.st_flags & SF_DATALESS:
             c.unread += s.st_size
         else:
