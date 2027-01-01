@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/emindeniz99/apfs-compress/compare/v0.1.1...v0.2.0) (2027-01-01)
+
+
+### Features
+
+* **tool:** say in status whether a tree is compressed ([c73364c](https://github.com/emindeniz99/apfs-compress/commit/c73364c7b63695795b0e88a521d44862d112272f))
+* **tool:** say in status whether a tree is compressed ([4899f2c](https://github.com/emindeniz99/apfs-compress/commit/4899f2c18af17e03b1c1d16daa561121ae289927))
+
+
+### Bug Fixes
+
+* **tool:** do not count AppleDouble files against a compressed tree ([b58beb7](https://github.com/emindeniz99/apfs-compress/commit/b58beb79a98d1757371d4ea5c1ba20d90ae02d1c))
+
 ## [0.1.1](https://github.com/emindeniz99/apfs-compress/compare/v0.1.0...v0.1.1) (2026-11-04)
 
 
